@@ -1,0 +1,28 @@
+#!/bin/bash
+# bitlocker-automount — scoped, root-owned mount helper.
+#
+# Allowed via a narrow NOPASSWD sudoers rule so the GUI flow needs only ONE
+# password (the BitLocker one), never the Mac password on every plug-in.
+#
+# Hardening:
+#   * Mounts READ-ONLY only (-o ro). Never read-write.
+#   * Device argument is strictly validated to /dev/diskNsM.
+#   * The BitLocker passphrase is read from STDIN — never argv/env-on-cmdline —
+#     so it can't be seen in `ps`.
+#
+# Installed to /usr/local/sbin/bitlocker-automount-ro-mount (root:wheel, 0755).
+
+set -u
+
+ANYLINUXFS="$(command -v anylinuxfs || echo /opt/homebrew/bin/anylinuxfs)"
+
+DEV="${1:-}"
+if ! printf '%s' "$DEV" | grep -qE '^/dev/disk[0-9]+s[0-9]+$'; then
+  echo "bitlocker-automount: invalid device '${DEV}'" >&2
+  exit 2
+fi
+
+IFS= read -r PASSPHRASE || true     # one line from stdin (no trailing newline needed)
+export ALFS_PASSPHRASE="$PASSPHRASE"
+
+exec "$ANYLINUXFS" mount -o ro "$DEV"

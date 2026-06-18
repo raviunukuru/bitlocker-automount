@@ -1,0 +1,120 @@
+#!/bin/bash
+# bitlocker-automount — CLI. Sets up (or removes) the auto-mount-on-plug-in
+# watcher that opens BitLocker drives READ-ONLY in Finder via anylinuxfs.
+set -u
+
+VERSION="0.1.0"
+LABEL="com.bitlocker-automount.agent"
+APPSUP="$HOME/Library/Application Support/bitlocker-automount"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+HELPER_DST="/usr/local/sbin/bitlocker-automount-ro-mount"
+SUDOERS_DST="/etc/sudoers.d/bitlocker-automount"
+LOG="${TMPDIR:-/tmp}/bitlocker-automount.log"
+
+# Locate bundled scripts (works for Homebrew libexec and a plain git clone).
+# Resolve symlinks so brew's bin-symlink points back to the Cellar keg.
+_src="$0"
+while [ -h "$_src" ]; do
+  _dir="$(cd "$(dirname "$_src")" && pwd)"; _src="$(readlink "$_src")"
+  case "$_src" in /*) ;; *) _src="$_dir/$_src" ;; esac
+done
+self="$(cd "$(dirname "$_src")" && pwd)"
+SRC=""
+for c in "$self/../libexec/bitlocker-automount" "$self/../libexec" "$self/../src" "$self/src" "$self"; do
+  if [ -f "$c/watcher.sh" ]; then SRC="$(cd "$c" && pwd)"; break; fi
+done
+
+die() { echo "✗ $*" >&2; exit 1; }
+
+require_anylinuxfs() {
+  command -v anylinuxfs >/dev/null 2>&1 || [ -x /opt/homebrew/bin/anylinuxfs ] || die \
+"anylinuxfs is required. Install it:
+    brew tap nohajc/anylinuxfs && brew trust nohajc/anylinuxfs && brew install anylinuxfs && anylinuxfs init"
+}
+
+cmd_install() {
+  [ "$(uname)" = "Darwin" ] || die "macOS only."
+  [ "$(uname -m)" = "arm64" ] || echo "⚠ anylinuxfs needs Apple Silicon (arm64). Continuing."
+  [ -n "$SRC" ] || die "could not find watcher.sh / unlock-gui.sh next to this command."
+  require_anylinuxfs
+
+  echo "Installing bitlocker-automount $VERSION…"
+  # 1) watcher scripts -> TCC-safe location (LaunchAgents can't exec from ~/Documents)
+  mkdir -p "$APPSUP"
+  cp "$SRC/watcher.sh" "$SRC/unlock-gui.sh" "$APPSUP/"
+  chmod +x "$APPSUP/watcher.sh" "$APPSUP/unlock-gui.sh"
+
+  # 2) scoped root helper + NOPASSWD sudoers rule (one Mac-password prompt)
+  echo "Setting up the read-only mount helper (needs your Mac password once)…"
+  sudo mkdir -p /usr/local/sbin
+  sudo install -o root -g wheel -m 0755 "$SRC/bitlocker-ro-mount" "$HELPER_DST"
+  local tmp; tmp="$(mktemp)"
+  printf '%s ALL=(root) NOPASSWD: %s\n' "$(id -un)" "$HELPER_DST" > "$tmp"
+  sudo install -o root -g wheel -m 0440 "$tmp" "$SUDOERS_DST"; rm -f "$tmp"
+  sudo visudo -cf "$SUDOERS_DST" >/dev/null || { sudo rm -f "$SUDOERS_DST"; die "sudoers rule invalid"; }
+
+  # 3) per-user LaunchAgent
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$PLIST" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$APPSUP/watcher.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+PLISTEOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  launchctl enable "gui/$(id -u)/$LABEL"
+  echo "✅ Installed. Plug in a BitLocker drive — a password box appears automatically,"
+  echo "   and the drive opens READ-ONLY in Finder."
+}
+
+cmd_uninstall() {
+  echo "Removing bitlocker-automount…"
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+  rm -rf "$APPSUP" "${TMPDIR:-/tmp}/.bitlocker-automount.$(id -u)"
+  echo "Removing root helper + sudoers rule (needs your Mac password)…"
+  sudo rm -f "$HELPER_DST" "$SUDOERS_DST"
+  echo "✅ Uninstalled. (anylinuxfs left installed; remove with: brew uninstall anylinuxfs)"
+}
+
+cmd_status() {
+  echo "bitlocker-automount $VERSION"
+  if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+    echo "  watcher: LOADED ($(pgrep -f "$APPSUP/watcher.sh" >/dev/null && echo running || echo idle))"
+  else
+    echo "  watcher: not installed (run: bitlocker-automount install)"
+  fi
+  [ -e "$HELPER_DST" ] && echo "  helper:  installed" || echo "  helper:  missing"
+  echo "  mounts:"; mount 2>/dev/null | grep -iE 'localhost:|nfs' | sed 's/^/    /' || true
+}
+
+case "${1:-help}" in
+  install)              cmd_install ;;
+  uninstall|remove)     cmd_uninstall ;;
+  status)               cmd_status ;;
+  version|-v|--version) echo "bitlocker-automount $VERSION" ;;
+  *) cat <<EOF
+bitlocker-automount $VERSION — open BitLocker drives read-only in Finder, automatically.
+
+Usage:
+  bitlocker-automount install     set up auto-mount on plug-in (asks Mac password once)
+  bitlocker-automount uninstall   remove it
+  bitlocker-automount status      show watcher / helper / mounts
+  bitlocker-automount version
+
+After install: just plug in a BitLocker drive — a password box appears and the
+drive mounts READ-ONLY in Finder. Requires anylinuxfs (brew tap nohajc/anylinuxfs).
+EOF
+  ;;
+esac
